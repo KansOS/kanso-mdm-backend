@@ -21,6 +21,11 @@ model Helper {
   totpLastUsedStep    Int?
   mfaFailedAttempts   Int       @default(0)
   mfaLockedUntil      DateTime?
+  // Separate lockout for the password gate itself (distinct from the TOTP
+  // gate above): failing your password doesn't count against your TOTP
+  // attempts budget, and vice versa.
+  loginFailedAttempts Int       @default(0)
+  loginLockedUntil    DateTime?
 
   recoveryCodes RecoveryCode[]
   sessions      Session[]

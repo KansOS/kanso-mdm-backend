@@ -1,6 +1,8 @@
 import {randomBytes} from 'node:crypto';
 import {
   ConflictException,
+  HttpException,
+  HttpStatus,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -20,6 +22,8 @@ import {Logger} from 'tslog';
 const logger = new Logger();
 const PRISMA_UNIQUE_CONSTRAINT_ERROR_CODE = 'P2002';
 const MFA_TOKEN_TTL_SECONDS = 5 * 60;
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
 
 @Injectable()
 export class AuthService {
@@ -41,6 +45,12 @@ export class AuthService {
       where: {email: dto.email},
     });
 
+    // Only an existing account has a budget to spend — an unknown email
+    // can never succeed anyway, so there's nothing to protect by locking it.
+    if (helper) {
+      await this.reserveLoginAttempt(helper.id);
+    }
+
     const passwordHash = helper?.passwordHash ?? (await this.dummyHash);
     const isPasswordValid = await argon2.verify(passwordHash, dto.password);
 
@@ -48,6 +58,11 @@ export class AuthService {
       logger.warn('Failed login attempt: invalid credentials');
       throw new UnauthorizedException('Invalid email or password.');
     }
+
+    await this.prisma.helper.update({
+      where: {id: helper.id},
+      data: {loginFailedAttempts: 0, loginLockedUntil: null},
+    });
 
     if (helper.totpEnabled) {
       const mfaToken = await this.jwtService.signAsync(
@@ -98,6 +113,42 @@ export class AuthService {
     const sessionToken = await this.sessionService.create(helperId);
     logger.info('Helper logged in: ' + helperId);
     return {accessToken, sessionToken};
+  }
+
+  // Every password attempt is counted before it's verified, atomically, so
+  // parallel guesses can't get more than MAX_LOGIN_ATTEMPTS through between
+  // two resets — same pattern as TotpService.reserveAttempt, but on its own
+  // counter: failing your password doesn't spend your TOTP attempts budget.
+  private async reserveLoginAttempt(helperId: string) {
+    const now = new Date();
+    await this.prisma.helper.updateMany({
+      where: {id: helperId, loginLockedUntil: {lte: now}},
+      data: {loginLockedUntil: null, loginFailedAttempts: 0},
+    });
+
+    const {loginFailedAttempts, loginLockedUntil} =
+      await this.prisma.helper.update({
+        where: {id: helperId},
+        data: {loginFailedAttempts: {increment: 1}},
+        select: {loginFailedAttempts: true, loginLockedUntil: true},
+      });
+
+    if (loginLockedUntil === null && loginFailedAttempts > MAX_LOGIN_ATTEMPTS) {
+      await this.prisma.helper.updateMany({
+        where: {id: helperId, loginLockedUntil: null},
+        data: {loginLockedUntil: new Date(now.getTime() + LOGIN_LOCK_MS)},
+      });
+      logger.warn(
+        'Login locked after too many attempts for helper: ' + helperId,
+      );
+    }
+
+    if (loginLockedUntil !== null || loginFailedAttempts > MAX_LOGIN_ATTEMPTS) {
+      throw new HttpException(
+        'Too many attempts. Try again later.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
   }
 
   private async verifyMfaToken(mfaToken: string): Promise<string> {
