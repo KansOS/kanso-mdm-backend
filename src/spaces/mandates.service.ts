@@ -1,4 +1,8 @@
-import {BadRequestException, Injectable} from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import {PrismaService} from '../prisma/prisma.service';
 import {SpacesService} from './spaces.service';
 import {CreateMandateDto} from './dto/create-mandate.dto';
@@ -41,6 +45,22 @@ export class MandatesService {
       },
       select: MANDATE_SELECT,
     });
+  }
+
+  async revoke(spaceId: string, helperId: string, revokedById: string) {
+    const inEffect = await this.findInEffect(spaceId, helperId);
+    if (!inEffect) {
+      throw new NotFoundException('No mandate in effect.');
+    }
+
+    const revoked = await this.prisma.mandate.update({
+      where: {id: inEffect.id},
+      data: {revokedAt: new Date(), revokedById},
+      select: MANDATE_SELECT,
+    });
+
+    await this.spacesService.removeMember(helperId, spaceId);
+    return revoked;
   }
 
   async findInEffect(spaceId: string, helperId: string) {
