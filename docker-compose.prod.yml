@@ -50,6 +50,18 @@ services:
       retries: 5
       start_period: 20s
 
+  # Expose `app` publiquement via un tunnel Cloudflare (HTTPS géré par
+  # Cloudflare, aucun port entrant à ouvrir sur ce serveur). Tunnel et
+  # routage du nom d'hôte public configurés dans le dashboard Zero Trust.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: kanso-mdm-cloudflared
+    command: tunnel --no-autoupdate run --token ${CF_TUNNEL_TOKEN}
+    restart: unless-stopped
+    depends_on:
+      - app
+    networks: [backend]
+
   # ponytail: adminer only via `--profile tools`, pas en prod.
   # Lié à 127.0.0.1 : jamais joignable depuis l'extérieur, même si lancé par
   # erreur — un tunnel SSH (`ssh -L 8080:localhost:8080 ...`) reste possible.
