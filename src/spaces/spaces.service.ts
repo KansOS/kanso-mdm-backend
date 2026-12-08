@@ -55,6 +55,12 @@ export class SpacesService {
     });
   }
 
+  async removeMember(helperId: string, spaceId: string): Promise<void> {
+    await this.prisma.spaceMembership
+      .delete({where: {spaceId_helperId: {spaceId, helperId}}})
+      .catch(() => undefined);
+  }
+
   async findDevicesForHelper(helperId: string, spaceId: string) {
     const space = await this.prisma.space.findFirst({
       where: {id: spaceId, memberships: {some: {helperId}}},
