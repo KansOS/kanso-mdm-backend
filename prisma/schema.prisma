@@ -97,13 +97,17 @@ enum ContactTrustLevel {
 }
 
 model Contact {
-  id         String            @id @default(uuid())
-  spaceId    String
-  space      Space             @relation(fields: [spaceId], references: [id], onDelete: Cascade)
-  identifier String
-  trustLevel ContactTrustLevel
+  id             String            @id @default(uuid())
+  spaceId        String
+  space          Space             @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+  label          String
+  phoneEncrypted String
+  phoneHmac      String
+  hmacKeyVersion String
+  trustLevel     ContactTrustLevel @default(en_validation)
 
   @@index([spaceId])
+  @@index([spaceId, hmacKeyVersion, phoneHmac])
 }
 
 model Device {

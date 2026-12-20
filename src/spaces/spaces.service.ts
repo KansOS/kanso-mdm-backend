@@ -3,10 +3,11 @@ import {
   ConflictException,
   Injectable,
 } from '@nestjs/common';
-import {Prisma} from '@prisma/client';
+import {ContactTrustLevel, Prisma} from '@prisma/client';
 import {randomInt} from 'node:crypto';
 import {SecretCipherService} from '../auth/secret-cipher.service';
 import {PrismaService} from '../prisma/prisma.service';
+import {ContactCryptoService} from './contact-crypto.service';
 import {CreateContactDto} from './dto/create-contact.dto';
 import {CreateSpaceDto} from './dto/create-space.dto';
 import {UpdateContactDto} from './dto/update-contact.dto';
@@ -15,7 +16,10 @@ const PAIRING_CODE_TTL_MS = 15 * 60 * 1000;
 const SPACE_SELECT = {id: true, pseudonym: true, createdAt: true} as const;
 const CONTACT_SELECT = {
   id: true,
-  identifier: true,
+  spaceId: true,
+  label: true,
+  phoneEncrypted: true,
+  hmacKeyVersion: true,
   trustLevel: true,
 } as const;
 const DEVICE_SELECT = {
@@ -31,6 +35,7 @@ export class SpacesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly secretCipher: SecretCipherService,
+    private readonly contactCrypto: ContactCryptoService,
   ) {}
 
   async create(helperId: string, dto: CreateSpaceDto) {
@@ -82,11 +87,12 @@ export class SpacesService {
       return null;
     }
 
-    return this.prisma.contact.findMany({
+    const contacts = await this.prisma.contact.findMany({
       where: {spaceId: space.id},
       orderBy: {id: 'asc'},
       select: CONTACT_SELECT,
     });
+    return contacts.map(contact => this.toContactResponse(contact));
   }
 
   async createContactForHelper(
@@ -103,14 +109,20 @@ export class SpacesService {
       return null;
     }
 
-    return this.prisma.contact.create({
+    const encryptedNumber = this.contactCrypto.encryptNumber(
+      space.id,
+      dto.numero,
+    );
+    const contact = await this.prisma.contact.create({
       data: {
         spaceId: space.id,
-        identifier: dto.identifier,
-        trustLevel: dto.trustLevel,
+        label: dto.libelle,
+        ...encryptedNumber,
+        trustLevel: dto.niveau_confiance ?? ContactTrustLevel.en_validation,
       },
       select: CONTACT_SELECT,
     });
+    return this.toContactResponse(contact);
   }
 
   async updateContactForHelper(
@@ -119,13 +131,17 @@ export class SpacesService {
     contactId: string,
     dto: UpdateContactDto,
   ) {
-    if (dto.identifier === undefined && dto.trustLevel === undefined) {
+    if (
+      dto.libelle === undefined &&
+      dto.numero === undefined &&
+      dto.niveau_confiance === undefined
+    ) {
       throw new BadRequestException(
         'At least one contact field must be provided.',
       );
     }
 
-    const contact = await this.prisma.contact.findFirst({
+    const existingContact = await this.prisma.contact.findFirst({
       where: {
         id: contactId,
         spaceId,
@@ -134,18 +150,41 @@ export class SpacesService {
       select: {id: true},
     });
 
-    if (!contact) {
+    if (!existingContact) {
       return null;
     }
 
-    return this.prisma.contact.update({
-      where: {id: contact.id},
+    const encryptedNumber =
+      dto.numero === undefined
+        ? {}
+        : this.contactCrypto.encryptNumber(spaceId, dto.numero);
+    const contact = await this.prisma.contact.update({
+      where: {id: existingContact.id},
       data: {
-        ...(dto.identifier !== undefined ? {identifier: dto.identifier} : {}),
-        ...(dto.trustLevel !== undefined ? {trustLevel: dto.trustLevel} : {}),
+        ...(dto.libelle !== undefined ? {label: dto.libelle} : {}),
+        ...encryptedNumber,
+        ...(dto.niveau_confiance !== undefined
+          ? {trustLevel: dto.niveau_confiance}
+          : {}),
       },
       select: CONTACT_SELECT,
     });
+    return this.toContactResponse(contact);
+  }
+
+  private toContactResponse(
+    contact: Prisma.ContactGetPayload<{select: typeof CONTACT_SELECT}>,
+  ) {
+    return {
+      id: contact.id,
+      libelle: contact.label,
+      numero: this.contactCrypto.decryptNumber(
+        contact.spaceId,
+        contact.phoneEncrypted,
+        contact.hmacKeyVersion,
+      ),
+      niveau_confiance: contact.trustLevel,
+    };
   }
 
   async deleteContactForHelper(
