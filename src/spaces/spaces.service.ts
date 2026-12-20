@@ -1,12 +1,27 @@
-import {ConflictException, Injectable} from '@nestjs/common';
-import {Prisma} from '@prisma/client';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+} from '@nestjs/common';
+import {ContactTrustLevel, Prisma} from '@prisma/client';
 import {randomInt} from 'node:crypto';
 import {SecretCipherService} from '../auth/secret-cipher.service';
 import {PrismaService} from '../prisma/prisma.service';
+import {ContactCryptoService} from './contact-crypto.service';
+import {CreateContactDto} from './dto/create-contact.dto';
 import {CreateSpaceDto} from './dto/create-space.dto';
+import {UpdateContactDto} from './dto/update-contact.dto';
 
 const PAIRING_CODE_TTL_MS = 15 * 60 * 1000;
 const SPACE_SELECT = {id: true, pseudonym: true, createdAt: true} as const;
+const CONTACT_SELECT = {
+  id: true,
+  spaceId: true,
+  label: true,
+  phoneEncrypted: true,
+  hmacKeyVersion: true,
+  trustLevel: true,
+} as const;
 const DEVICE_SELECT = {
   id: true,
   pseudonym: true,
@@ -20,6 +35,7 @@ export class SpacesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly secretCipher: SecretCipherService,
+    private readonly contactCrypto: ContactCryptoService,
   ) {}
 
   async create(helperId: string, dto: CreateSpaceDto) {
@@ -59,6 +75,138 @@ export class SpacesService {
     await this.prisma.spaceMembership
       .delete({where: {spaceId_helperId: {spaceId, helperId}}})
       .catch(() => undefined);
+  }
+
+  async findContactsForHelper(helperId: string, spaceId: string) {
+    const space = await this.prisma.space.findFirst({
+      where: {id: spaceId, memberships: {some: {helperId}}},
+      select: {id: true},
+    });
+
+    if (!space) {
+      return null;
+    }
+
+    const contacts = await this.prisma.contact.findMany({
+      where: {spaceId: space.id},
+      orderBy: {id: 'asc'},
+      select: CONTACT_SELECT,
+    });
+    return contacts.map(contact => this.toContactResponse(contact));
+  }
+
+  async createContactForHelper(
+    helperId: string,
+    spaceId: string,
+    dto: CreateContactDto,
+  ) {
+    const space = await this.prisma.space.findFirst({
+      where: {id: spaceId, memberships: {some: {helperId}}},
+      select: {id: true},
+    });
+
+    if (!space) {
+      return null;
+    }
+
+    const encryptedNumber = this.contactCrypto.encryptNumber(
+      space.id,
+      dto.numero,
+    );
+    const contact = await this.prisma.contact.create({
+      data: {
+        spaceId: space.id,
+        label: dto.libelle,
+        ...encryptedNumber,
+        trustLevel: dto.niveau_confiance ?? ContactTrustLevel.en_validation,
+      },
+      select: CONTACT_SELECT,
+    });
+    return this.toContactResponse(contact);
+  }
+
+  async updateContactForHelper(
+    helperId: string,
+    spaceId: string,
+    contactId: string,
+    dto: UpdateContactDto,
+  ) {
+    if (
+      dto.libelle === undefined &&
+      dto.numero === undefined &&
+      dto.niveau_confiance === undefined
+    ) {
+      throw new BadRequestException(
+        'At least one contact field must be provided.',
+      );
+    }
+
+    const existingContact = await this.prisma.contact.findFirst({
+      where: {
+        id: contactId,
+        spaceId,
+        space: {memberships: {some: {helperId}}},
+      },
+      select: {id: true},
+    });
+
+    if (!existingContact) {
+      return null;
+    }
+
+    const encryptedNumber =
+      dto.numero === undefined
+        ? {}
+        : this.contactCrypto.encryptNumber(spaceId, dto.numero);
+    const contact = await this.prisma.contact.update({
+      where: {id: existingContact.id},
+      data: {
+        ...(dto.libelle !== undefined ? {label: dto.libelle} : {}),
+        ...encryptedNumber,
+        ...(dto.niveau_confiance !== undefined
+          ? {trustLevel: dto.niveau_confiance}
+          : {}),
+      },
+      select: CONTACT_SELECT,
+    });
+    return this.toContactResponse(contact);
+  }
+
+  private toContactResponse(
+    contact: Prisma.ContactGetPayload<{select: typeof CONTACT_SELECT}>,
+  ) {
+    return {
+      id: contact.id,
+      libelle: contact.label,
+      numero: this.contactCrypto.decryptNumber(
+        contact.spaceId,
+        contact.phoneEncrypted,
+        contact.hmacKeyVersion,
+      ),
+      niveau_confiance: contact.trustLevel,
+    };
+  }
+
+  async deleteContactForHelper(
+    helperId: string,
+    spaceId: string,
+    contactId: string,
+  ): Promise<boolean> {
+    const contact = await this.prisma.contact.findFirst({
+      where: {
+        id: contactId,
+        spaceId,
+        space: {memberships: {some: {helperId}}},
+      },
+      select: {id: true},
+    });
+
+    if (!contact) {
+      return false;
+    }
+
+    await this.prisma.contact.delete({where: {id: contact.id}});
+    return true;
   }
 
   async findDevicesForHelper(helperId: string, spaceId: string) {
